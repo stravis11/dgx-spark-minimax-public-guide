@@ -1,346 +1,402 @@
-# Deploy MiniMax M2.7 AWQ on a 2-Node DGX Spark Cluster
+# Deploy MiniMax M3 on Two NVIDIA DGX Spark Nodes
 
-A practical guide for deploying `cyankiwi/MiniMax-M2.7-AWQ-4bit` on a dual-node NVIDIA DGX Spark cluster with `eugr/spark-vllm-docker`, exposing a single OpenAI-compatible endpoint from the head node.
+A practical guide for serving `Sebesky/MiniMax-M3-W4A16-GPTQ` across two
+NVIDIA DGX Spark (GB10) systems with an OpenAI-compatible vLLM endpoint.
 
-This guide is aimed at engineers and IT practitioners who are comfortable with Linux, Docker, SSH, and basic network troubleshooting.
+This is an experimental, community-supported deployment. It uses the tested
+MiniMax M3 branch of `spark-vllm-docker`, not the older MiniMax M2.7 recipe or
+a stock stable vLLM image.
 
-## Overview
+## What this deploys
 
-This setup uses:
+- Two DGX Spark nodes, one GB10 GPU and 128 GB unified memory per node
+- MiniMax M3 W4A16 GPTQ at tensor parallelism 2
+- Text inference with MiniMax M3 reasoning and tool-call parsing
+- One OpenAI-compatible API on the head node, port `8000`
+- A choice of three KV-cache/attention configurations
 
-- **2 DGX Spark nodes**
-- **`eugr/spark-vllm-docker`** for Spark-aware clustered serving
-- **vLLM** with Ray distributed execution
-- **Tensor parallelism across both nodes**
-- **OpenAI-compatible API serving on the head node**
+Recommended starting configuration:
 
-Recommended model:
+- Model: `Sebesky/MiniMax-M3-W4A16-GPTQ`
+- Recipe: `minimax-m3-w4a16-gptq-kvarn`
+- Context: 131,072 tokens
+- Thinking mode: enabled
 
-- `cyankiwi/MiniMax-M2.7-AWQ-4bit`
+> **Scope:** The deployment package is validated for text serving. MiniMax M3
+> is natively multimodal, but vision is not enabled or validated in this
+> two-Spark configuration and would substantially reduce available text
+> context.
 
-## High-level architecture
+## Why a special M3 package is required
 
-- **Head node**
-  - API endpoint
-  - Ray head
-  - vLLM server process
-- **Worker node**
-  - Ray worker
-  - distributed model worker
-- **Clients**
-  - connect only to the **head node**
+MiniMax M3 has roughly 428 billion total parameters. The official BF16 model
+and standard deployment recipes target much larger GPU systems. Two DGX Spark
+nodes need a 4-bit weight checkpoint and GB10-specific runtime work to fit the
+model plus its KV cache.
 
-The worker node is not a client-facing API endpoint.
+The deployment used here provides:
 
----
+- A calibrated W4A16 GPTQ checkpoint
+- A pinned vLLM build with MiniMax M3 support
+- GB10/SM121 attention and KV-cache integrations
+- MiniMax M3 reasoning-parser and tool-parser fixes
+- Optional EAGLE3 speculative decoding
+- Multi-node launch and model-copy tooling
+
+Upstream references:
+
+- [MiniMax M3 official repository](https://github.com/MiniMax-AI/MiniMax-M3)
+- [Official vLLM MiniMax M3 recipe](https://recipes.vllm.ai/MiniMaxAI/MiniMax-M3)
+- [Two-DGX-Spark deployment branch](https://github.com/a3refaat/spark-vllm-docker/tree/minimax-m3-4bit-w4a16)
+- [Model checkpoint](https://huggingface.co/Sebesky/MiniMax-M3-W4A16-GPTQ)
+
+## Architecture
+
+- **Head node**: API server, launcher, model build, and one TP shard
+- **Worker node**: second TP shard
+- **Direct ConnectX/RoCE link**: NCCL traffic and model distribution
+- **Clients**: connect only to the head node
+
+The worker is not a second API endpoint.
 
 ## Prerequisites
 
-Before starting, confirm the following on both machines:
+On both nodes:
 
-- Docker is installed and functioning
-- The two nodes can reach each other over the high-speed direct interconnect
-- Passwordless SSH works from the head node to the worker node
-- You know the correct:
-  - head-node direct-link IP
-  - worker-node direct-link IP
-  - SSH username used from head -> worker
-  - bootstrap TCP interface name
-  - RDMA/RoCE interface names for NCCL
+- NVIDIA DGX Spark with current system software
+- Docker and the NVIDIA container runtime
+- A working high-speed ConnectX/RoCE link between the nodes
+- At least 250 GB of free NVMe storage per node
+- Internet access for the initial image build and model downloads
 
-Test SSH first from the head node:
+From the head node:
+
+- Passwordless SSH to the worker
+- A Hugging Face account and token with access to the model repositories
+- `git`, `curl`, and standard Linux administration tools
+
+Validate SSH before doing anything else:
 
 ```bash
-ssh <worker-user>@<worker-direct-ip> "hostname && whoami"
+ssh <worker-user>@<worker-ip> "hostname && whoami"
 ```
 
-If that command does not work cleanly, fix SSH before continuing.
+If this prompts for a password or fails, fix SSH first.
 
----
+## 1. Clone the tested MiniMax M3 branch
 
-## Step 1: Clone the Spark deployment repo
-
-On the head node:
+Run on the head node:
 
 ```bash
-git clone https://github.com/eugr/spark-vllm-docker.git
+git clone --branch minimax-m3-4bit-w4a16 \
+  https://github.com/a3refaat/spark-vllm-docker.git
 cd spark-vllm-docker
 ```
 
----
+Do not use the default branch from `eugr/spark-vllm-docker` for these exact
+commands. At the time of writing, the M3 package, recipes, mods, and
+`build-deploy.sh` live on the branch above.
 
-## Step 2: Create the cluster environment file
+## 2. Configure the two-node cluster
 
-Create a `.env` file in the repo root.
-
-Example:
-
-```env
-CLUSTER_NODES=<head-direct-ip>,<worker-direct-ip>
-COPY_HOSTS=<worker-direct-ip>
-LOCAL_IP=<head-direct-ip>
-MASTER_PORT=29501
-ETH_IF=<tcp-bootstrap-interface>
-IB_IF=<rdma-or-roce-interface-list>
-CONTAINER_NCCL_SOCKET_IFNAME=<tcp-bootstrap-interface>
-CONTAINER_NCCL_IB_HCA=<rdma-or-roce-interface-list>
-CONTAINER_NCCL_IB_DISABLE=0
-CONTAINER_NCCL_IGNORE_CPU_AFFINITY=1
-CONTAINER_OMP_NUM_THREADS=8
-```
-
-### Notes
-
-- `CLUSTER_NODES` should list the head node first
-- `COPY_HOSTS` should typically be the worker node
-- `ETH_IF` is the TCP bootstrap/control interface
-- `IB_IF` is the RDMA/RoCE device list for NCCL
-- Interface names vary by system, so verify them on your hardware
-
----
-
-## Step 3: Create a MiniMax recipe
-
-Create `recipes/minimax-m2.7-awq.yaml` with the following content:
-
-```yaml
-recipe_version: "1"
-name: MiniMax-M2.7-AWQ
-description: vLLM serving MiniMax-M2.7-AWQ with Ray distributed backend
-
-model: cyankiwi/MiniMax-M2.7-AWQ-4bit
-container: vllm-node-tf5
-cluster_only: true
-mods: []
-
-defaults:
-  port: 8000
-  host: 0.0.0.0
-  tensor_parallel: 2
-  gpu_memory_utilization: 0.85
-  max_model_len: 196608
-
-env: {}
-
-command: |
-  vllm serve cyankiwi/MiniMax-M2.7-AWQ-4bit \
-      --trust-remote-code \
-      --port {port} \
-      --host {host} \
-      --gpu-memory-utilization {gpu_memory_utilization} \
-      -tp {tensor_parallel} \
-      --distributed-executor-backend ray \
-      --max-model-len {max_model_len} \
-      --load-format fastsafetensors \
-      --enable-auto-tool-choice \
-      --tool-call-parser minimax_m2 \
-      --reasoning-parser minimax_m2_append_think
-```
-
-### Important
-
-If you build the TF5 image, the recipe must use:
-
-```yaml
-container: vllm-node-tf5
-```
-
-If the recipe points to `vllm-node`, launch may fail because the expected image name does not exist.
-
----
-
-## Step 4: Build and copy the image
-
-From the head node:
+The easiest path is the included discovery helper:
 
 ```bash
-./build-and-copy.sh --tf5 -u <ssh-user> -c
+./autodiscover.sh
 ```
 
-Depending on repo revision, you may need to specify the copy target explicitly:
+Review the generated `.env`. It should identify:
+
+- the head-node ConnectX IP
+- the worker-node ConnectX IP
+- the worker in `PEER_NODES` and/or `COPY_HOSTS`
+- the correct Ethernet/RDMA interfaces
+
+If discovery does not produce the right addresses, follow the deployment
+repo's [networking guide](https://github.com/a3refaat/spark-vllm-docker/blob/minimax-m3-4bit-w4a16/docs/NETWORKING.md)
+and correct `.env` before continuing.
+
+Confirm the direct path from the head:
 
 ```bash
-./build-and-copy.sh --tf5 -u <ssh-user> -c <worker-direct-ip>
+ping -c 3 <worker-ip>
+ssh <worker-user>@<worker-ip> "ip address"
 ```
 
-### Why `--tf5`
-
-This path is the working one for this deployment because:
-
-- it uses the TF5 / Transformers 5 stack needed for the MiniMax setup
-- it avoids the more failure-prone local rebuild flow
-- it produces the `vllm-node-tf5` image used by the recipe
-
-Verify the image exists on both nodes:
-
-```bash
-docker images | grep vllm-node-tf5
-```
-
----
-
-## Step 5: Clean up old test containers
-
-If you previously experimented with other vLLM images or earlier layouts, remove them before launch.
+## 3. Export the Hugging Face token
 
 On the head node:
 
 ```bash
-docker stop vllm-head vllm_node 2>/dev/null || true
-docker rm vllm-head vllm_node 2>/dev/null || true
+export HF_TOKEN="<your-hugging-face-token>"
 ```
 
-On the worker node:
+Do not commit this token to `.env`, a recipe, or Git.
+
+## 4. Build and distribute the M3 image
+
+From the repository root on the head node:
 
 ```bash
-docker stop vllm-worker vllm_node 2>/dev/null || true
-docker rm vllm-worker vllm_node 2>/dev/null || true
+./build-deploy.sh -c <worker-ip>
 ```
 
----
+This builds the pinned M3 runtime and the GB10-specific b12x layer, then copies
+the resulting image to the worker. A cold source build can take one to two
+hours; subsequent builds are faster because the build cache is reused.
 
-## Step 6: Launch the model
-
-From the head node:
+Verify the image on both nodes:
 
 ```bash
-./run-recipe.sh minimax-m2.7-awq --config .env
+docker images | grep minimax-m3
+ssh <worker-user>@<worker-ip> "docker images | grep minimax-m3"
 ```
 
-What should happen:
+## 5. Download and copy the model
 
-- head container starts
-- worker container starts
-- Ray head and worker join
-- the model downloads if not already cached
-- vLLM serves on port 8000 on the head node
+Download the model once on the head, then copy it over the direct link:
 
-First startup may take a while because the model can be large and needs time to download and load.
+```bash
+./hf-download.sh Sebesky/MiniMax-M3-W4A16-GPTQ \
+  -c <worker-ip> --copy-parallel
+```
 
----
+The two b12x recipes also require the validated EAGLE3 drafter:
 
-## Step 7: Verify the endpoint
+```bash
+./hf-download.sh Sebesky/MiniMax-M3-EAGLE3-RTN-INT4 \
+  -c <worker-ip> --copy-parallel
+```
+
+The serving containers run offline, so the drafter must already exist in the
+host Hugging Face cache on both nodes before a b12x launch.
+
+## 6. Prepare both nodes before launch
+
+MiniMax M3 runs close to the unified-memory limit. Drop filesystem page caches
+on **both nodes before** launching:
+
+```bash
+sync
+echo 3 | sudo tee /proc/sys/vm/drop_caches
+```
+
+Run the same command on the worker, or invoke it from the head:
+
+```bash
+ssh <worker-user>@<worker-ip> \
+  'sync && echo 3 | sudo tee /proc/sys/vm/drop_caches'
+```
+
+Never drop caches during or after model loading. Doing so can cause severe
+memory thrashing and may require a power cycle.
+
+## 7. Choose and launch a recipe
+
+### Recommended first run: KVarN
+
+KVarN provides the densest KV cache and avoids downloading or loading the
+EAGLE3 drafter:
+
+```bash
+./run-recipe.sh --no-ray \
+  -d recipes/minimax-m3-w4a16-gptq-kvarn.yaml
+```
+
+### Faster decode: b12x with FP8 KV and EAGLE3
+
+```bash
+./run-recipe.sh --no-ray \
+  -d recipes/minimax-m3-w4a16-gptq-b12x-fp8-eagle3.yaml
+```
+
+### Longer b12x context: NVFP4 KV and EAGLE3
+
+```bash
+./run-recipe.sh --no-ray \
+  -d recipes/minimax-m3-w4a16-gptq-b12x-nvfp4-eagle3.yaml
+```
+
+The recipes use vLLM's multiprocessing distributed backend across the two
+nodes. Do not add Ray unless you are deliberately developing a different
+topology.
+
+Wait several minutes for model loading, kernel compilation, and warmup.
+
+## 8. Verify health and model registration
 
 On the head node:
 
 ```bash
+curl --fail http://127.0.0.1:8000/health
 curl http://127.0.0.1:8000/v1/models
 ```
 
 Expected model ID:
 
 ```text
-cyankiwi/MiniMax-M2.7-AWQ-4bit
+Sebesky/MiniMax-M3-W4A16-GPTQ
 ```
 
-For remote clients, use the head node address only:
+If `/health` is not ready, inspect the head and worker container logs before
+retrying. Model loading and first-time kernel compilation are not instant.
 
-```text
-http://<head-reachable-ip>:8000/v1
-```
-
-Do not point clients at the worker node.
-
----
-
-## Step 8: Test with an OpenAI-compatible client
-
-Example request:
+## 9. Test the OpenAI-compatible endpoint
 
 ```bash
 curl http://<head-reachable-ip>:8000/v1/chat/completions \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer dummy" \
   -d '{
-    "model": "cyankiwi/MiniMax-M2.7-AWQ-4bit",
+    "model": "Sebesky/MiniMax-M3-W4A16-GPTQ",
     "messages": [
       {"role": "user", "content": "Reply with exactly: hello_ok"}
-    ]
+    ],
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "max_tokens": 64,
+    "chat_template_kwargs": {"thinking_mode": "enabled"}
   }'
 ```
 
-If your local stack does not enforce auth, the API key can be any non-empty string.
+MiniMax recommends `temperature=1.0` and `top_p=0.95`.
 
----
+### Thinking modes
+
+M3 supports these per-request values in `chat_template_kwargs`:
+
+- `enabled`: reasons before every response; recommended for agents and tools
+- `adaptive`: lets the model choose whether to reason
+- `disabled`: lowest-latency direct responses
+
+For multi-turn tool use, explicitly choose `enabled` so reasoning remains
+consistent after tool results.
 
 ## Client configuration
 
-For OpenCode or any OpenAI-compatible desktop client, use:
+For OpenCode, OpenClaw, or another OpenAI-compatible client:
 
-- **Provider type**: OpenAI-compatible
-- **Base URL**: `http://<head-reachable-ip>:8000/v1`
-- **API key**: any non-empty value
-- **Model**: `cyankiwi/MiniMax-M2.7-AWQ-4bit`
+- Provider: OpenAI-compatible
+- Base URL: `http://<head-reachable-ip>:8000/v1`
+- API key: any non-empty value, unless you add real authentication
+- Model: `Sebesky/MiniMax-M3-W4A16-GPTQ`
 
----
+Only expose port `8000` to networks you trust. This setup does not configure
+TLS, authentication, or a public reverse proxy.
+
+## Switching recipes
+
+Stop the running cluster before launching another recipe:
+
+```bash
+./launch-cluster.sh stop
+```
+
+Each recipe applies a different mod stack to a fresh container. Stacking b12x
+and KVarN modifications in the same running container is unsupported.
+
+## Safe tuning
+
+Start with the recipe defaults. The most useful overrides are:
+
+```bash
+./run-recipe.sh --no-ray \
+  --max-model-len 131072 \
+  --gpu-mem 0.93 \
+  -d recipes/minimax-m3-w4a16-gptq-kvarn.yaml
+```
+
+- Keep GPU memory utilization at `0.93` for initial validation.
+- Reduce `max_model_len` if startup reports insufficient KV-cache capacity.
+- Raising `max_num_batched_tokens` can improve prefill throughput but consumes
+  memory that would otherwise hold KV cache.
+- Do not override the profiled GPU-block count upward.
+- `--block-size 128` is mandatory for MiniMax M3 sparse attention.
+
+The configured context ceiling is not the same as cold-prompt latency. Very
+large uncached prompts can take minutes to prefill on GB10 memory bandwidth;
+prefix-cache hits can return much faster.
 
 ## Troubleshooting
 
-### Image copy fails to the worker node
+### Startup fails a memory check
 
-Common causes:
+1. Stop the cluster.
+2. Remove stale containers and shared-memory segments.
+3. Drop page caches on both nodes.
+4. Retry with `--gpu-mem 0.93` and a smaller context.
 
-- wrong SSH username
-- host key issues
-- head -> worker SSH not actually working passwordlessly
+Cleanup after a failed launch:
 
-Fix by validating SSH manually and using the correct `-u <ssh-user>` value.
-
-### Launch says the image does not exist
-
-Check the recipe image name.
-
-If you built with `--tf5`, you want:
-
-```yaml
-container: vllm-node-tf5
+```bash
+docker rm -f vllm_node 2>/dev/null || true
+sudo find /dev/shm -name 'psm_*' -delete
 ```
 
-### `/v1/models` is not ready yet
+Run cleanup on the worker too. Only delete `psm_*` segments after the failed
+containers are stopped; never do this to a live server.
 
-If containers are up but the API is not responding yet, the model may still be downloading or loading.
+### A node becomes unresponsive during loading
 
-Wait longer and verify processes are still active.
+This usually indicates unified-memory overcommit and NVMe-backed page
+thrashing. Do not increase profiled block counts or memory utilization. After
+recovery, clean stale containers, drop caches before launch, and reduce the
+context ceiling.
 
-### Client still appears to use an old model
+### The b12x recipe cannot find the draft model
 
-In many cases the cluster is healthy, but the application is still pointed at an old backend.
+Prefetch the exact validated drafter on both nodes:
 
-Check:
+```text
+Sebesky/MiniMax-M3-EAGLE3-RTN-INT4
+```
 
-- base URL
-- model name
-- local app config
-- service restart status
+Do not substitute a BF16 or slim/shared-embedding drafter.
 
-### Worker node used as API endpoint
+### Tool calls or reasoning are malformed
 
-This setup is not intended for clients to call the worker directly.
+Confirm the active recipe includes:
 
-Always route clients to the head node.
+```text
+--tool-call-parser minimax_m3
+--reasoning-parser minimax_m3
+--enable-auto-tool-choice
+```
 
----
+Also verify the client is not applying an incompatible chat template.
 
-## Recommended validation checklist
+### The client reaches an old model
 
-- `vllm-node-tf5` exists on both nodes
-- containers are running on both nodes
-- Ray cluster is joined
-- `curl http://127.0.0.1:8000/v1/models` works on the head node
-- remote clients can use `http://<head-reachable-ip>:8000/v1`
+Check the client's base URL and model ID, then restart the client integration.
+The correct API is on the head node only.
 
----
+## Validation checklist
 
-## Summary
+- Passwordless SSH works from head to worker
+- The ConnectX/RoCE path is selected in `.env`
+- The M3 image exists on both nodes
+- The target model exists in both Hugging Face caches
+- The EAGLE3 drafter exists on both nodes when using b12x
+- Page caches were dropped before launch on both nodes
+- `/health` returns HTTP 200 on the head
+- `/v1/models` reports `Sebesky/MiniMax-M3-W4A16-GPTQ`
+- A chat completion succeeds with `thinking_mode=enabled`
+- Clients use the head-node URL only
 
-The most reliable path for this deployment is:
+## Important caveats
 
-1. Use `eugr/spark-vllm-docker`
-2. Configure the direct cluster fabric correctly
-3. Build with `--tf5`
-4. Use the correct SSH user for head -> worker copy
-5. Ensure the recipe uses `vllm-node-tf5`
-6. Launch from the head node
-7. Expose only the head node to clients
+- This is experimental community software, not an NVIDIA or MiniMax-supported
+  reference architecture.
+- The model, runtime, recipes, and patches evolve quickly. Pin known-working
+  revisions before using this in production.
+- The default deployment is text-only.
+- It runs close to the two-node memory limit; background workloads can make a
+  previously successful configuration fail to start.
+- Add authentication, firewall rules, and TLS before exposing the endpoint
+  outside a trusted LAN.
 
-With those pieces in place, a dual-node DGX Spark cluster can serve `cyankiwi/MiniMax-M2.7-AWQ-4bit` as a working OpenAI-compatible endpoint.
+## Legacy MiniMax M2.7 guide
+
+This repository originally documented `cyankiwi/MiniMax-M2.7-AWQ-4bit` with
+the TF5 `spark-vllm-docker` path. That version remains available in the Git
+history at commit [`20e95a2`](https://github.com/stravis11/dgx-spark-minimax-public-guide/tree/20e95a2).
